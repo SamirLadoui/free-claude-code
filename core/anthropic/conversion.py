@@ -165,6 +165,68 @@ def _assert_no_forbidden_assistant_block(block: Any) -> None:
         )
 
 
+def _anthropic_image_source_to_openai_url(source: Any) -> str:
+    """Convert an Anthropic image ``source`` to an OpenAI ``image_url`` URL string.
+
+    Supports ``base64`` sources (rendered as a ``data:`` URI) and ``url`` sources
+    (passed through). Raises :class:`OpenAIConversionError` for anything else so the
+    failure surfaces as a clear client error instead of a malformed upstream request.
+    """
+    if not isinstance(source, dict):
+        raise OpenAIConversionError(
+            "User message image block has an unsupported source; expected an object "
+            "with base64 data or a url."
+        )
+    source_type = source.get("type")
+    if source_type == "base64":
+        data = source.get("data") or source.get("base64") or ""
+        if not data:
+            raise OpenAIConversionError(
+                "User message image block (base64) is missing image data."
+            )
+        media_type = source.get("media_type") or "image/png"
+        return f"data:{media_type};base64,{data}"
+    if source_type == "url":
+        url = source.get("url")
+        if not url:
+            raise OpenAIConversionError(
+                "User message image block (url) is missing the image url."
+            )
+        return str(url)
+    raise OpenAIConversionError(
+        f"User message image block has an unsupported source type {source_type!r}; "
+        "expected 'base64' or 'url'."
+    )
+
+
+def _image_block_to_openai_part(block: Any) -> dict[str, Any]:
+    """Build an OpenAI ``image_url`` content part from an Anthropic image block."""
+    source = get_block_attr(block, "source")
+    return {
+        "type": "image_url",
+        "image_url": {"url": _anthropic_image_source_to_openai_url(source)},
+    }
+
+
+def _user_message_from_parts(parts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Render accumulated user content parts as one OpenAI ``role: user`` message.
+
+    Text-only runs collapse to a plain string (joined with newlines) to match the
+    long-standing behavior for non-vision turns. When any image part is present the
+    message uses the OpenAI multi-part ``content`` list so vision-capable providers
+    receive the image; empty text parts are dropped from that list.
+    """
+    if not parts:
+        return None
+    if any(part.get("type") == "image_url" for part in parts):
+        rich_parts = [
+            part for part in parts if part.get("type") != "text" or part.get("text")
+        ]
+        return {"role": "user", "content": rich_parts}
+    text = "\n".join(part.get("text", "") for part in parts)
+    return {"role": "user", "content": text}
+
+
 class AnthropicToOpenAIConverter:
     """Convert Anthropic message format to OpenAI-compatible format."""
 
@@ -414,26 +476,25 @@ class AnthropicToOpenAIConverter:
             }
 
         result: list[dict[str, Any]] = []
-        text_parts: list[str] = []
+        parts: list[dict[str, Any]] = []
         cleared = False
 
-        def flush_text() -> None:
-            if text_parts:
-                result.append({"role": "user", "content": "\n".join(text_parts)})
-                text_parts.clear()
+        def flush_parts() -> None:
+            message = _user_message_from_parts(parts)
+            if message is not None:
+                result.append(message)
+            parts.clear()
 
         for block in content:
             block_type = get_block_type(block)
             if block_type == "text":
-                text_parts.append(get_block_attr(block, "text", ""))
-            elif block_type == "image":
-                raise OpenAIConversionError(
-                    "User message image blocks are not supported for OpenAI chat "
-                    "conversion; use a vision-capable native Anthropic provider or "
-                    "extend the converter."
+                parts.append(
+                    {"type": "text", "text": get_block_attr(block, "text", "")}
                 )
+            elif block_type == "image":
+                parts.append(_image_block_to_openai_part(block))
             elif block_type == "tool_result":
-                flush_text()
+                flush_parts()
                 tool_content = get_block_attr(block, "content", "")
                 serialized = _serialize_tool_result_content(tool_content)
                 tuid = get_block_attr(block, "tool_use_id")
@@ -458,32 +519,31 @@ class AnthropicToOpenAIConverter:
             else:
                 pass
 
-        flush_text()
+        flush_parts()
         return {"messages": result, "cleared_pending": cleared}
 
     @staticmethod
     def _convert_user_message(content: list[Any]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
-        text_parts: list[str] = []
+        parts: list[dict[str, Any]] = []
 
-        def flush_text() -> None:
-            if text_parts:
-                result.append({"role": "user", "content": "\n".join(text_parts)})
-                text_parts.clear()
+        def flush_parts() -> None:
+            message = _user_message_from_parts(parts)
+            if message is not None:
+                result.append(message)
+            parts.clear()
 
         for block in content:
             block_type = get_block_type(block)
 
             if block_type == "text":
-                text_parts.append(get_block_attr(block, "text", ""))
-            elif block_type == "image":
-                raise OpenAIConversionError(
-                    "User message image blocks are not supported for OpenAI chat "
-                    "conversion; use a vision-capable native Anthropic provider or "
-                    "extend the converter."
+                parts.append(
+                    {"type": "text", "text": get_block_attr(block, "text", "")}
                 )
+            elif block_type == "image":
+                parts.append(_image_block_to_openai_part(block))
             elif block_type == "tool_result":
-                flush_text()
+                flush_parts()
                 tool_content = get_block_attr(block, "content", "")
                 serialized = _serialize_tool_result_content(tool_content)
                 result.append(
@@ -494,7 +554,7 @@ class AnthropicToOpenAIConverter:
                     }
                 )
 
-        flush_text()
+        flush_parts()
         return result
 
     @staticmethod

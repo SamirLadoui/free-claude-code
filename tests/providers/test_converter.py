@@ -582,13 +582,195 @@ def test_assistant_redacted_thinking_omitted_from_openai_chat():
     assert "reasoning_content" not in result[0]
 
 
-def test_convert_user_message_image_raises():
+def test_convert_user_message_image_url_to_openai_part():
     content = [
         MockBlock(type="image", source={"type": "url", "url": "https://example.com/x"})
     ]
     messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "https://example.com/x"},
+                }
+            ],
+        }
+    ]
+
+
+def test_convert_user_message_image_base64_to_data_uri():
+    content = [
+        MockBlock(
+            type="image",
+            source={
+                "type": "base64",
+                "media_type": "image/jpeg",
+                "data": "QUJD",
+            },
+        )
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result == [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64,QUJD"},
+                }
+            ],
+        }
+    ]
+
+
+def test_convert_user_message_base64_defaults_media_type():
+    content = [MockBlock(type="image", source={"type": "base64", "data": "QUJD"})]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result[0]["content"][0]["image_url"]["url"] == "data:image/png;base64,QUJD"
+
+
+def test_convert_user_message_text_then_image_preserves_order():
+    content = [
+        MockBlock(type="text", text="What is in this image?"),
+        MockBlock(
+            type="image",
+            source={"type": "base64", "media_type": "image/png", "data": "QUJD"},
+        ),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert len(result) == 1
+    assert result[0]["role"] == "user"
+    assert result[0]["content"] == [
+        {"type": "text", "text": "What is in this image?"},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+    ]
+
+
+def test_convert_user_message_multiple_images():
+    content = [
+        MockBlock(type="image", source={"type": "url", "url": "https://a/1"}),
+        MockBlock(type="image", source={"type": "url", "url": "https://a/2"}),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert [part["image_url"]["url"] for part in result[0]["content"]] == [
+        "https://a/1",
+        "https://a/2",
+    ]
+
+
+def test_convert_user_message_image_drops_empty_text_part():
+    content = [
+        MockBlock(type="text", text=""),
+        MockBlock(type="image", source={"type": "url", "url": "https://a/1"}),
+    ]
+    messages = [MockMessage("user", content)]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result[0]["content"] == [
+        {"type": "image_url", "image_url": {"url": "https://a/1"}}
+    ]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"type": "base64", "media_type": "image/png"},  # missing data
+        {"type": "url"},  # missing url
+        {"type": "file", "file_id": "abc"},  # unsupported source type
+        "not-a-dict",
+    ],
+    ids=["base64_no_data", "url_no_url", "unsupported_type", "non_dict_source"],
+)
+def test_convert_user_message_invalid_image_source_raises(source):
+    content = [MockBlock(type="image", source=source)]
+    messages = [MockMessage("user", content)]
     with pytest.raises(OpenAIConversionError):
         AnthropicToOpenAIConverter.convert_messages(messages)
+
+
+def test_convert_assistant_image_still_raises():
+    content = [
+        MockBlock(type="image", source={"type": "url", "url": "https://example.com/x"})
+    ]
+    messages = [MockMessage("assistant", content)]
+    with pytest.raises(OpenAIConversionError, match="Assistant image"):
+        AnthropicToOpenAIConverter.convert_messages(messages)
+
+
+def test_convert_user_image_after_pending_tool_results():
+    """Image in the same user turn as tool results (injection path) converts cleanly."""
+    messages = [
+        MockMessage(
+            "assistant",
+            [
+                MockBlock(type="tool_use", id="call_z", name="Read", input={}),
+                MockBlock(type="text", text="Post-tool commentary"),
+            ],
+        ),
+        MockMessage(
+            "user",
+            [
+                MockBlock(
+                    type="tool_result", tool_use_id="call_z", content="file contents"
+                ),
+                MockBlock(type="text", text="Now look at this:"),
+                MockBlock(type="image", source={"type": "url", "url": "https://a/1"}),
+            ],
+        ),
+    ]
+    result = AnthropicToOpenAIConverter.convert_messages(messages)
+    assert result[0]["role"] == "assistant" and "tool_calls" in result[0]
+    assert result[1] == {
+        "role": "tool",
+        "tool_call_id": "call_z",
+        "content": "file contents",
+    }
+    # Deferred post-tool assistant commentary is replayed before later user content.
+    assert result[2] == {"role": "assistant", "content": "Post-tool commentary"}
+    assert result[3] == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Now look at this:"},
+            {"type": "image_url", "image_url": {"url": "https://a/1"}},
+        ],
+    }
+
+
+def test_build_base_request_body_passes_image_through():
+    """End-to-end: a real MessagesRequest with an image yields OpenAI image_url parts."""
+    req = MessagesRequest.model_validate(
+        {
+            "model": "vision-model",
+            "max_tokens": 128,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Describe this."},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": "QUJD",
+                            },
+                        },
+                    ],
+                }
+            ],
+        }
+    )
+    body = build_base_request_body(req)
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": "Describe this."},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,QUJD"}},
+    ]
 
 
 def test_convert_assistant_text_after_tool_use_splits_for_openai_chat():
